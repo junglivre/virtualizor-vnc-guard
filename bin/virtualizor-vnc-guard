@@ -1,0 +1,324 @@
+#!/usr/bin/env python3
+
+import argparse
+import json
+import os
+import socket
+import subprocess
+import time
+from pathlib import Path
+
+
+MAP_PATH = Path(os.environ.get("VIRT_VNC_MAP_PATH", "/etc/pve/priv/virtualizor-vnc-map.json"))
+NODE = subprocess.run(["hostname", "-s"], capture_output=True, text=True, check=True).stdout.strip()
+NODE_CONF_DIR = Path(f"/etc/pve/nodes/{NODE}/qemu-server")
+LOOP_INTERVAL = float(os.environ.get("VIRT_GUARD_LOOP_INTERVAL", "2"))
+CONFIG_RECONCILE_INTERVAL = float(os.environ.get("VIRT_GUARD_CONFIG_RECONCILE_INTERVAL", "60"))
+PASSWORD_REFRESH_INTERVAL = float(os.environ.get("VIRT_GUARD_PASSWORD_REFRESH_INTERVAL", "5"))
+MIGRATION_GRACE_WINDOW = float(os.environ.get("VIRT_GUARD_MIGRATION_GRACE_WINDOW", "20"))
+
+
+def log(message: str) -> None:
+    print(f"[virtualizor-vnc-guard] {message}", flush=True)
+
+
+def run(cmd: list[str], check: bool = True) -> str:
+    result = subprocess.run(cmd, capture_output=True, text=True)
+    if check and result.returncode != 0:
+        raise RuntimeError(result.stderr.strip() or f"command failed: {' '.join(cmd)}")
+    return result.stdout
+
+
+def parse_kv(text: str, prefix: str) -> str | None:
+    needle = f"{prefix}:"
+    for line in text.splitlines():
+        if line.startswith(needle):
+            return line.split(":", 1)[1].strip()
+    return None
+
+
+def parse_pending_new_args(text: str) -> str | None:
+    for line in text.splitlines():
+        if line.startswith("new args:"):
+            return line.split(":", 1)[1].strip()
+    return None
+
+
+def qmp_socket_path(vmid: int) -> Path:
+    return Path(f"/var/run/qemu-server/{vmid}.qmp")
+
+
+def get_qmp_identity(vmid: int) -> tuple[int, int] | None:
+    sock_path = qmp_socket_path(vmid)
+    if not sock_path.exists():
+        return None
+    stat_info = sock_path.stat()
+    return stat_info.st_ino, stat_info.st_mtime_ns
+
+
+def qmp_execute(vmid: int, payload: dict) -> dict:
+    sock_path = str(qmp_socket_path(vmid))
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+        sock.connect(sock_path)
+        sock.recv(4096)
+        sock.sendall((json.dumps({"execute": "qmp_capabilities"}) + "\r\n").encode())
+        sock.recv(4096)
+        sock.sendall((json.dumps(payload) + "\r\n").encode())
+        data = b""
+        deadline = time.time() + 2
+        while time.time() < deadline:
+            chunk = sock.recv(65535)
+            if not chunk:
+                break
+            data += chunk
+            try:
+                return json.loads(data.decode())
+            except Exception:
+                continue
+    raise RuntimeError(f"invalid qmp response for vm {vmid}")
+
+
+def qmp_query_vnc_servers(vmid: int) -> list[dict]:
+    payload = qmp_execute(vmid, {"execute": "query-vnc-servers"})
+    return payload.get("return", [])
+
+
+def qmp_ensure_tcp_vnc(vmid: int, vncport: int) -> None:
+    qmp_execute(
+        vmid,
+        {
+            "execute": "display-update",
+            "arguments": {
+                "type": "vnc",
+                "addresses": [
+                    {
+                        "type": "inet",
+                        "host": "0.0.0.0",
+                        "port": str(vncport),
+                    }
+                ],
+            },
+        },
+    )
+
+
+def qmp_set_vnc_password(vmid: int, password: str) -> None:
+    qmp_execute(
+        vmid,
+        {
+            "execute": "change-vnc-password",
+            "arguments": {
+                "password": password,
+            },
+        },
+    )
+
+
+def hmp_execute(vmid: int, commands: list[str]) -> str:
+    payload = "".join(f"{command}\n" for command in [*commands, "quit"])
+    result = subprocess.run(
+        ["qm", "monitor", str(vmid)],
+        input=payload,
+        capture_output=True,
+        text=True,
+    )
+    output = f"{result.stdout}{result.stderr}"
+    if result.returncode != 0:
+        raise RuntimeError(output.strip() or f"hmp command failed for vm {vmid}")
+    return output
+
+
+def hmp_info_vnc(vmid: int) -> str:
+    return hmp_execute(vmid, ["info vnc"])
+
+
+def find_hmp_vnc_display(info_text: str, vncport: int) -> str | None:
+    current_display = None
+
+    for raw_line in info_text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if line.endswith(":") and not line.startswith(("Server:", "Auth:", "Display:")):
+            current_display = line[:-1]
+            continue
+        if line.startswith("Server:"):
+            server = line.split(":", 1)[1].strip()
+            if current_display and f":{vncport} " in f"{server} ":
+                return current_display
+    return None
+
+
+def hmp_set_vnc_password(vmid: int, password: str, vncport: int, display: int) -> None:
+    info_text = hmp_info_vnc(vmid)
+    hmp_display = find_hmp_vnc_display(info_text, vncport)
+
+    if hmp_display:
+        hmp_execute(vmid, [f"set_password vnc {password} -d {hmp_display}"])
+        return
+
+    # Fall back to the expected legacy name when HMP does not expose a named match.
+    hmp_execute(vmid, [f"set_password vnc {password} -d vnc{display}"])
+
+
+def has_expected_tcp_server(vnc_servers: list[dict], vncport: int) -> bool:
+    expected_port = str(vncport)
+    for entry in vnc_servers:
+        for server in entry.get("server", []):
+            if server.get("family") in {"ipv4", "ipv6"} and server.get("service") == expected_port:
+                return True
+    return False
+
+
+def ensure_config(vmid: int, desired_args: str, current_args: str | None, pending_new_args: str | None) -> None:
+    if current_args == desired_args:
+        needs_fix = pending_new_args is not None and pending_new_args != desired_args
+    else:
+        needs_fix = pending_new_args != desired_args
+    if not needs_fix:
+        return
+    run(["qm", "set", str(vmid), "--args", desired_args])
+    log(f"vm {vmid}: applied qm args '{desired_args}'")
+
+
+def vm_is_migrating(current_cfg: str | None) -> bool:
+    if not current_cfg:
+        return False
+    lock_value = parse_kv(current_cfg, "lock")
+    return lock_value == "migrate"
+
+
+def reconcile_config(vmid: int, desired_args: str) -> bool:
+    current_cfg = run(["qm", "config", str(vmid), "--current"])
+    if vm_is_migrating(current_cfg):
+        log(f"vm {vmid}: migration lock active, skipping config reconcile")
+        return False
+
+    current_args = parse_kv(current_cfg, "args")
+    pending_cfg = run(["qm", "pending", str(vmid)])
+    pending_new_args = parse_pending_new_args(pending_cfg)
+    ensure_config(vmid, desired_args, current_args, pending_new_args)
+    return True
+
+
+def mark_runtime_change(vmid: int, state: dict, now: float) -> None:
+    state["last_password_refresh"] = 0
+    state["migration_grace_until"] = now + MIGRATION_GRACE_WINDOW
+    log(f"vm {vmid}: detected new runtime, forcing VNC password refresh window")
+
+
+def refresh_runtime(vmid: int, vncport: int, password: str, state: dict, now: float) -> None:
+    qmp_identity = get_qmp_identity(vmid)
+    if qmp_identity is None:
+        state.pop("qmp_identity", None)
+        state["last_password_refresh"] = 0
+        return
+
+    if state.get("qmp_identity") != qmp_identity:
+        state["qmp_identity"] = qmp_identity
+        mark_runtime_change(vmid, state, now)
+
+    vnc_servers = qmp_query_vnc_servers(vmid)
+    listener_restored = False
+
+    if not has_expected_tcp_server(vnc_servers, vncport):
+        qmp_ensure_tcp_vnc(vmid, vncport)
+        listener_restored = True
+        log(f"vm {vmid}: restored runtime TCP VNC listener on 0.0.0.0:{vncport}")
+
+    last_password_refresh = state.get("last_password_refresh", 0)
+    migration_grace_until = state.get("migration_grace_until", 0)
+    should_refresh_password = (
+        listener_restored
+        or last_password_refresh == 0
+        or now < migration_grace_until
+        or (now - last_password_refresh) >= PASSWORD_REFRESH_INTERVAL
+    )
+
+    if password and should_refresh_password:
+        hmp_set_vnc_password(vmid, password, vncport=vncport, display=vncport - 5900)
+        state["last_password_refresh"] = now
+        log(f"vm {vmid}: refreshed runtime VNC password via HMP")
+
+
+def handle_vm(vmid: int, record: dict, state: dict, now: float) -> None:
+    password = record.get("password", "")
+    vncport = int(record["vncport"])
+    display = int(record["display"])
+    desired_args = f"-vnc 0.0.0.0:{display},password=on"
+
+    if (now - state.get("last_config_reconcile", 0)) >= CONFIG_RECONCILE_INTERVAL:
+        if reconcile_config(vmid, desired_args):
+            state["last_config_reconcile"] = now
+
+    status_text = run(["qm", "status", str(vmid)])
+    if "status: running" not in status_text:
+        state.pop("qmp_identity", None)
+        state["last_password_refresh"] = 0
+        return
+
+    refresh_runtime(vmid, vncport, password, state, now)
+
+
+def run_once(states: dict[int, dict] | None = None, log_summary: bool = True) -> int:
+    if not MAP_PATH.exists():
+        log(f"shared VNC map not found at {MAP_PATH}")
+        return 1
+
+    if not NODE_CONF_DIR.exists():
+        log(f"node config dir not found: {NODE_CONF_DIR}")
+        return 1
+
+    with MAP_PATH.open("r", encoding="utf-8") as handle:
+        payload = json.load(handle)
+
+    records = payload.get("records", {})
+    states = states if states is not None else {}
+    processed = 0
+    seen_vmids = set()
+    now = time.time()
+
+    for conf_path in sorted(NODE_CONF_DIR.glob("*.conf")):
+        vmid = int(conf_path.stem)
+        record = records.get(str(vmid))
+        if not record or not int(record.get("vnc", 0)):
+            continue
+        seen_vmids.add(vmid)
+        try:
+            vm_state = states.setdefault(vmid, {})
+            handle_vm(vmid, record, vm_state, now)
+            processed += 1
+        except Exception as exc:
+            log(f"vm {vmid}: {exc}")
+
+    for stale_vmid in list(states):
+        if stale_vmid not in seen_vmids:
+            states.pop(stale_vmid, None)
+
+    if log_summary:
+        log(f"checked {processed} VNC-enabled VM(s) on {NODE}")
+    return 0
+
+
+def loop_forever() -> int:
+    states: dict[int, dict] = {}
+    while True:
+        run_once(states=states, log_summary=False)
+        time.sleep(LOOP_INTERVAL)
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Repair Virtualizor VNC config and runtime listeners")
+    parser.add_argument("--loop", action="store_true", help="run continuously with short polling interval")
+    return parser.parse_args()
+
+
+def main() -> int:
+    args = parse_args()
+    if args.loop:
+        return loop_forever()
+    return run_once()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

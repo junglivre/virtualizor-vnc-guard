@@ -1,0 +1,7 @@
+[Unit]
+Description=Export Virtualizor VNC metadata to PMXCFS
+
+[Service]
+Type=oneshot
+EnvironmentFile=/etc/default/virtualizor-vnc-export
+ExecStart=/usr/local/sbin/virtualizor-vnc-export

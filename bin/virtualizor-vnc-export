@@ -1,0 +1,130 @@
+#!/usr/bin/env python3
+
+import json
+import os
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+from shutil import which
+from pathlib import Path
+
+
+MYSQL_BIN_OVERRIDE = os.environ.get("VIRT_MYSQL_BIN", "")
+MYSQL_USER = os.environ.get("VIRT_MYSQL_USER", "root")
+MYSQL_PASSWORD = os.environ.get("VIRT_MYSQL_PASSWORD", "")
+MYSQL_DB = os.environ.get("VIRT_MYSQL_DB", "virtualizor")
+VMID_OFFSET = int(os.environ.get("VIRT_VMID_OFFSET", "1000"))
+MAP_PATH = Path(os.environ.get("VIRT_VNC_MAP_PATH", "/etc/pve/priv/virtualizor-vnc-map.json"))
+
+
+def fail(message: str) -> None:
+    print(message, file=sys.stderr)
+    sys.exit(1)
+
+
+def detect_mysql_bin() -> str:
+    if MYSQL_BIN_OVERRIDE:
+        return MYSQL_BIN_OVERRIDE
+
+    candidates = [
+        "/usr/local/emps/bin/mysql",
+        "mysql",
+    ]
+
+    for candidate in candidates:
+        resolved = which(candidate) if "/" not in candidate else candidate
+        if resolved and os.path.exists(resolved) and os.access(resolved, os.X_OK):
+            return resolved
+
+    fail(
+        "mysql client not found; set VIRT_MYSQL_BIN or install a mysql client "
+        "(tried /usr/local/emps/bin/mysql and mysql from PATH)"
+    )
+
+
+def run_mysql(query: str) -> str:
+    if not MYSQL_PASSWORD:
+        fail("VIRT_MYSQL_PASSWORD is empty")
+
+    mysql_bin = detect_mysql_bin()
+    cmd = [
+        mysql_bin,
+        "-N",
+        "-B",
+        f"-u{MYSQL_USER}",
+        f"-p{MYSQL_PASSWORD}",
+        "-e",
+        f"use {MYSQL_DB}; {query}",
+    ]
+    result = subprocess.run(cmd, capture_output=True, text=True)
+    if result.returncode != 0:
+        fail(result.stderr.strip() or "mysql query failed")
+    return result.stdout
+
+
+def build_payload() -> dict:
+    query = (
+        "select vpsid, serid, hostname, vnc, vncport, vnc_passwd "
+        "from vps where vnc = 1 and vncport > 0"
+    )
+    rows = run_mysql(query)
+    records = {}
+
+    for raw_line in rows.splitlines():
+        if not raw_line.strip():
+            continue
+        parts = raw_line.split("\t")
+        if len(parts) < 6:
+            continue
+
+        vpsid = int(parts[0])
+        serid = int(parts[1])
+        hostname = parts[2]
+        vnc_enabled = int(parts[3])
+        vncport = int(parts[4])
+        password = parts[5]
+        vmid = VMID_OFFSET + vpsid
+
+        records[str(vmid)] = {
+            "vmid": vmid,
+            "vpsid": vpsid,
+            "serid": serid,
+            "hostname": hostname,
+            "vnc": vnc_enabled,
+            "vncport": vncport,
+            "display": vncport - 5900,
+            "password": password,
+        }
+
+    return {
+        "generated_at": int(time.time()),
+        "vmid_offset": VMID_OFFSET,
+        "records": records,
+    }
+
+
+def write_json(payload: dict) -> None:
+    MAP_PATH.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(prefix=".virtualizor-vnc-map.", dir=str(MAP_PATH.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(payload, handle, indent=2, sort_keys=True)
+            handle.write("\n")
+        os.chmod(tmp_path, stat.S_IRUSR | stat.S_IWUSR)
+        os.replace(tmp_path, MAP_PATH)
+    finally:
+        if os.path.exists(tmp_path):
+            os.unlink(tmp_path)
+
+
+def main() -> int:
+    payload = build_payload()
+    write_json(payload)
+    print(f"exported {len(payload['records'])} VNC entries to {MAP_PATH}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

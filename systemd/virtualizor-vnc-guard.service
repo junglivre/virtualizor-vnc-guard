@@ -1,0 +1,13 @@
+[Unit]
+Description=Repair Virtualizor VNC config and runtime listeners
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/virtualizor-vnc-guard --loop
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

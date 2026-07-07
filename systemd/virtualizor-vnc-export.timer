@@ -1,0 +1,10 @@
+[Unit]
+Description=Refresh Virtualizor VNC metadata map
+
+[Timer]
+OnBootSec=20s
+OnUnitActiveSec=60s
+Unit=virtualizor-vnc-export.service
+
+[Install]
+WantedBy=timers.target

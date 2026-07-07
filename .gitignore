@@ -1,0 +1,16 @@
+__pycache__/
+*.pyc
+*.pyo
+*.swp
+*.swo
+.DS_Store
+
+# Local environment overrides
+.env
+.env.*
+env/*.local
+env/virtualizor-vnc-export.env
+
+# Local editor and tooling state
+.idea/
+.vscode/
